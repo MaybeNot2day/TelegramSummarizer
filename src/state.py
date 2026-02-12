@@ -1,0 +1,116 @@
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def default_state() -> dict[str, Any]:
+    return {
+        "last_message_ids": {},
+        "sent_run_ids": [],
+        "updated_at": _utc_now_iso(),
+    }
+
+
+def _normalize_state(state: dict[str, Any], max_run_ids: int = 30) -> dict[str, Any]:
+    result = default_state()
+
+    last_message_ids = state.get("last_message_ids", {})
+    if isinstance(last_message_ids, dict):
+        normalized_ids: dict[str, int] = {}
+        for key, value in last_message_ids.items():
+            try:
+                normalized_ids[str(key)] = int(value)
+            except Exception:
+                continue
+        result["last_message_ids"] = normalized_ids
+
+    sent_run_ids = state.get("sent_run_ids", [])
+    if isinstance(sent_run_ids, list):
+        deduped: list[str] = []
+        seen: set[str] = set()
+        for item in sent_run_ids:
+            run_id = str(item).strip()
+            if run_id and run_id not in seen:
+                seen.add(run_id)
+                deduped.append(run_id)
+        result["sent_run_ids"] = deduped[-max_run_ids:]
+
+    updated_at = state.get("updated_at")
+    if isinstance(updated_at, str) and updated_at.strip():
+        result["updated_at"] = updated_at
+
+    return result
+
+
+def load_state(path: str = "state.json", max_run_ids: int = 30) -> dict[str, Any]:
+    state_path = Path(path)
+    if not state_path.exists():
+        return default_state()
+
+    try:
+        with state_path.open("r", encoding="utf-8") as handle:
+            raw = json.load(handle)
+        if not isinstance(raw, dict):
+            raise ValueError("state file must be a JSON object")
+        return _normalize_state(raw, max_run_ids=max_run_ids)
+    except Exception:
+        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        backup_path = state_path.with_name(f"{state_path.name}.bak.{timestamp}")
+        try:
+            os.replace(state_path, backup_path)
+        except Exception:
+            pass
+        return default_state()
+
+
+def save_state(state: dict[str, Any], path: str = "state.json", max_run_ids: int = 30) -> None:
+    state_path = Path(path)
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+
+    normalized = _normalize_state(state, max_run_ids=max_run_ids)
+    normalized["updated_at"] = _utc_now_iso()
+
+    fd, temp_path = tempfile.mkstemp(prefix=".state.", suffix=".tmp", dir=str(state_path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(normalized, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+        os.replace(temp_path, state_path)
+    finally:
+        if os.path.exists(temp_path):
+            os.unlink(temp_path)
+
+
+def get_last_message_id(state: dict[str, Any], channel_key: str) -> int:
+    try:
+        return int(state.get("last_message_ids", {}).get(channel_key, 0))
+    except Exception:
+        return 0
+
+
+def set_last_message_id(state: dict[str, Any], channel_key: str, message_id: int) -> None:
+    state.setdefault("last_message_ids", {})[channel_key] = int(message_id)
+
+
+def is_run_sent(state: dict[str, Any], run_id: str) -> bool:
+    return run_id in state.get("sent_run_ids", [])
+
+
+def mark_run_sent(state: dict[str, Any], run_id: str, max_run_ids: int = 30) -> None:
+    run_id = run_id.strip()
+    if not run_id:
+        return
+
+    sent_run_ids = list(state.get("sent_run_ids", []))
+    if run_id not in sent_run_ids:
+        sent_run_ids.append(run_id)
+    state["sent_run_ids"] = sent_run_ids[-max_run_ids:]

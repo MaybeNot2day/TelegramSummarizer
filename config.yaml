@@ -1,0 +1,66 @@
+timezone: Asia/Tbilisi
+schedule_times:
+  - "11:00"
+  - "23:30"
+
+categories:
+  - Crypto
+  - Economics
+  - AI
+  - Other
+
+channels:
+  - channel_key: Tuna_Youhuan
+    entity: "@tunasyouhuan"
+  - channel_key: InfinityHedge
+    entity: "@infinityhedge"
+  - channel_key: Y22
+    entity: "@y22_trades"
+  - channel_key: RunnerXBT
+    entity: "@runnerxbtInsight1"
+  - channel_key: InvestingBeanStock
+    entity: "@investingbeanstock"
+  - channel_key: ComeCircle
+    entity: "@comecircle_alfa"
+  - channel_key: CryptoNarratives
+    entity: "@cryptonarratives1"
+  - channel_key: ShoalResearch
+    entity: "@shoalresearch"
+  - channel_key: ahboyashreads
+    entity: "@ahboyashreads"
+  - channel_key: decentraliseddotco
+    entity: "@decentraliseddotco"
+  - channel_key: aggrnews
+    entity: "@AGGRENEWSWIRE"
+  - channel_key: Frens Market Feeds
+    entity: "@RetardFrens"
+  - channel_key: Walter Bloomberg
+    entity: "@WalterBloomberg"
+  - channel_key: Futuris
+    entity: "@Futuris"
+    
+  
+summarization:
+  # Split-model routing:
+  # - chunk model handles first-pass per-chunk summaries
+  # - merge model handles final synthesis
+  chunk_model_primary: claude-haiku-4-5-20251001
+  chunk_model_fallbacks: []
+  merge_model_primary: claude-opus-4-5-latest
+  merge_model_fallbacks:
+    - claude-sonnet-4-5-20250929
+  max_messages_per_channel: 200
+  max_total_messages_per_run: 2500
+  max_chars_per_message: 700
+  target_chunk_input_tokens: 12000
+  chunk_concurrency: 2
+  json_repair_retries: 2
+
+pipeline:
+  lock_file: .pipeline.lock
+  run_timeout_seconds: 1800
+  state_flush_mode: end_of_run
+
+telegram:
+  user_session_name: tg_user
+  bot_session_name: tg_bot
