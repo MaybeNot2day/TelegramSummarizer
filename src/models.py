@@ -17,6 +17,7 @@ class SummarizationConfig:
     chunk_model_fallbacks: list[str] = field(default_factory=list)
     merge_model_primary: str = ""
     merge_model_fallbacks: list[str] = field(default_factory=list)
+    model_pricing_usd_per_million: dict[str, dict[str, float]] = field(default_factory=dict)
     max_messages_per_channel: int = 200
     max_total_messages_per_run: int = 2500
     max_chars_per_message: int = 700
@@ -78,6 +79,9 @@ class Summary:
     categories: dict[str, list[Topic]]
     model: str
     generated_at: datetime
+    usage: dict[str, Any] = field(default_factory=dict)
+    deduplicated_topics: int = 0
+    dropped_as_seen: int = 0
 
 
 @dataclass(frozen=True)

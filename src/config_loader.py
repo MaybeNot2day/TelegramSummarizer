@@ -80,6 +80,30 @@ def _coerce_model_list(value: object, field_name: str) -> list[str]:
     return [str(item).strip() for item in value if str(item).strip()]
 
 
+def _coerce_model_pricing(value: object, field_name: str) -> dict[str, dict[str, float]]:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError(f"{field_name} must be a mapping")
+
+    pricing: dict[str, dict[str, float]] = {}
+    for model_name, row in value.items():
+        model = str(model_name).strip()
+        if not model:
+            continue
+        if not isinstance(row, dict):
+            raise ValueError(f"{field_name}.{model} must be a mapping with input/output")
+        try:
+            input_price = float(row.get("input", 0.0))
+            output_price = float(row.get("output", 0.0))
+        except Exception as exc:
+            raise ValueError(f"{field_name}.{model} input/output must be numeric") from exc
+        if input_price < 0 or output_price < 0:
+            raise ValueError(f"{field_name}.{model} input/output must be >= 0")
+        pricing[model] = {"input": input_price, "output": output_price}
+    return pricing
+
+
 def _load_yaml(path: Path) -> dict:
     if not path.exists():
         raise FileNotFoundError(f"Missing config file: {path}")
@@ -159,6 +183,10 @@ def load_config(config_path: str = "config.yaml", env_path: str = ".env") -> Con
         chunk_model_fallbacks=chunk_model_fallbacks,
         merge_model_primary=merge_model_primary,
         merge_model_fallbacks=merge_model_fallbacks,
+        model_pricing_usd_per_million=_coerce_model_pricing(
+            summarization_raw.get("model_pricing_usd_per_million", {}),
+            "summarization.model_pricing_usd_per_million",
+        ),
         max_messages_per_channel=int(summarization_raw.get("max_messages_per_channel", 200)),
         max_total_messages_per_run=int(summarization_raw.get("max_total_messages_per_run", 2500)),
         max_chars_per_message=int(summarization_raw.get("max_chars_per_message", 700)),

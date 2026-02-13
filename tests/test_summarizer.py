@@ -4,10 +4,13 @@ from dataclasses import replace
 from datetime import datetime, timezone
 import unittest
 
-from src.models import Message, RunContext
+from src.models import Message, RunContext, Summary, Topic
 from src.summarizer import (
     CHUNK_SYSTEM_PROMPT,
     MERGE_SYSTEM_PROMPT,
+    apply_novelty_filter,
+    collect_headlines,
+    deduplicate_summary_topics,
     _extract_json_block,
     chunk_messages_by_tokens,
     render_summary_markdown,
@@ -135,10 +138,12 @@ class SummarizerTests(unittest.IsolatedAsyncioTestCase):
         caller = FakeModelCaller()
 
         summary = await summarize_messages(messages, cfg, ctx, model_caller=caller)
-        markdown = render_summary_markdown(summary, ctx)
+        markdown = render_summary_markdown(summary, ctx, source_entities={"chan": "@sourcechan"})
 
         self.assertIn("# Telegram Digest", markdown)
         self.assertIn("## Crypto", markdown)
+        self.assertIn("https://t.me/sourcechan/1", markdown)
+        self.assertIn("Tokens: in=", markdown)
 
     async def test_summarize_tolerates_partial_chunk_failures(self) -> None:
         cfg = build_test_config()
@@ -172,6 +177,40 @@ class SummarizerTests(unittest.IsolatedAsyncioTestCase):
         summary = await summarize_messages(messages, cfg, ctx, model_caller=FlakyChunkCaller())
         self.assertGreaterEqual(len(summary.categories["Crypto"]), 1)
 
+    def test_deduplicate_and_novelty_filters(self) -> None:
+        summary = replace(
+            Summary(
+                categories={
+                    "Crypto": [
+                        Topic("BTC Move", "up fast", ["chan:1"]),
+                        Topic("BTC Move", "same thing", ["chan:2"]),
+                        Topic("ETH Move", "new data", ["chan:3"]),
+                    ],
+                    "Economics": [],
+                    "AI": [],
+                    "Other": [],
+                },
+                model="m",
+                generated_at=datetime.now(timezone.utc),
+            ),
+            usage={"total_input_tokens": 0, "total_output_tokens": 0, "total_estimated_cost_usd": 0.0},
+        )
+
+        deduped = deduplicate_summary_topics(summary)
+        self.assertEqual(len(deduped.categories["Crypto"]), 2)
+        self.assertEqual(deduped.deduplicated_topics, 1)
+
+        seen = []
+        first, added = apply_novelty_filter(deduped, seen)
+        self.assertEqual(first.dropped_as_seen, 0)
+        self.assertEqual(len(added), 2)
+
+        second, _ = apply_novelty_filter(deduped, added)
+        self.assertEqual(len(second.categories["Crypto"]), 0)
+        self.assertGreater(second.dropped_as_seen, 0)
+
+        headlines = collect_headlines(deduped)
+        self.assertIn("BTC Move", headlines)
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,6 +7,7 @@ import importlib.util
 from pathlib import Path
 from typing import Any
 
+from src.channel_management import handle_channel_command
 from src.config_loader import load_config
 from src.fetcher import create_user_client
 from src.scheduler import run_pipeline, setup_scheduler
@@ -73,6 +74,47 @@ async def _disconnect_client(client: Any) -> None:
         await maybe_coro
 
 
+def _owner_matches_event(event: Any, owner_chat_id: int | str) -> bool:
+    owner = str(owner_chat_id).strip()
+    if not owner:
+        return False
+
+    if owner.lstrip("-").isdigit():
+        owner_num = int(owner)
+        chat_id = getattr(event, "chat_id", None)
+        sender_id = getattr(event, "sender_id", None)
+        return chat_id == owner_num or sender_id == owner_num
+
+    owner_name = owner.lower().lstrip("@")
+    chat = getattr(event, "chat", None)
+    username = getattr(chat, "username", None)
+    if isinstance(username, str) and username.lower() == owner_name:
+        return True
+    sender = getattr(event, "sender", None)
+    sender_username = getattr(sender, "username", None)
+    return isinstance(sender_username, str) and sender_username.lower() == owner_name
+
+
+def setup_owner_command_handler(bot_client: Any, config: Any, state_path: str) -> None:
+    try:
+        from telethon import events
+    except Exception:
+        return
+
+    @bot_client.on(events.NewMessage(incoming=True))
+    async def _on_message(event: Any) -> None:
+        if not _owner_matches_event(event, config.owner_chat_id):
+            return
+
+        text = str(getattr(event, "raw_text", "") or "").strip()
+        if not text.startswith("/"):
+            return
+
+        response = handle_channel_command(text, config=config, state_path=state_path)
+        if response:
+            await event.respond(response)
+
+
 async def _async_main(args: argparse.Namespace) -> int:
     verify_runtime_dependencies()
     env_path = resolve_env_path(args.env)
@@ -106,11 +148,13 @@ async def _async_main(args: argparse.Namespace) -> int:
             print(json.dumps(result, sort_keys=True))
 
         scheduler = setup_scheduler(config, scheduled_job)
+        setup_owner_command_handler(bot_client, config, args.state_path)
         scheduler.start()
         print(
             f"Scheduler running in timezone {config.timezone}. "
             f"Scheduled times: {', '.join(config.schedule_times)}"
         )
+        print("Bot commands enabled: /channels, /add_channel, /remove_channel, /reset_channels")
         print("Press Ctrl+C to exit.")
 
         await asyncio.Event().wait()

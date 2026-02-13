@@ -90,6 +90,35 @@ class ConfigLoaderTests(unittest.TestCase):
         self.assertEqual(cfg.summarization.chunk_model_fallbacks, ["claude-haiku-4-5-latest"])
         self.assertEqual(cfg.summarization.merge_model_fallbacks, ["claude-opus-4-5-latest"])
 
+    def test_load_config_model_pricing_success(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config_path = root / "config.yaml"
+            config_path.write_text(
+                textwrap.dedent(
+                    """
+                    timezone: America/Los_Angeles
+                    schedule_times: ["11:00"]
+                    categories: [Crypto, Economics, AI, Other]
+                    channels:
+                      - channel_key: one
+                        entity: "@channel1"
+                    summarization:
+                      model_primary: claude-sonnet-4-5-20250929
+                      model_pricing_usd_per_million:
+                        claude-haiku-4-5:
+                          input: 1.0
+                          output: 5.0
+                    """
+                ).strip()
+                + "\n",
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, BASE_ENV, clear=True):
+                cfg = load_config(str(config_path))
+
+        self.assertIn("claude-haiku-4-5", cfg.summarization.model_pricing_usd_per_million)
+
     def test_invalid_timezone_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

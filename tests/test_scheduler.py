@@ -15,6 +15,7 @@ from src.scheduler import (
     build_run_id,
     run_pipeline,
 )
+from src.state import save_state
 from tests.helpers import build_test_config
 
 
@@ -84,6 +85,41 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(first["status"], "sent")
         self.assertEqual(second["status"], "skipped_duplicate")
+
+    async def test_run_pipeline_uses_state_channel_overrides(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = build_test_config(lock_file=str(root / ".lock"))
+            state_path = str(root / "state.json")
+            output_dir = str(root / "output")
+            save_state(
+                {
+                    "last_message_ids": {},
+                    "sent_run_ids": [],
+                    "channels_override": [{"channel_key": "alt", "entity": "@alt_entity"}],
+                },
+                state_path,
+            )
+
+            captured_channel_keys: list[str] = []
+
+            async def fake_fetch(*, client, config, last_message_ids, window_start, window_end):
+                del client, last_message_ids, window_start, window_end
+                captured_channel_keys.extend(channel.channel_key for channel in config.channels)
+                return FetchResult(messages=[], updated_last_message_ids={}, dropped_message_count=0)
+
+            with patch("src.scheduler.fetch_new_messages", new=AsyncMock(side_effect=fake_fetch)):
+                result = await run_pipeline(
+                    user_client=object(),
+                    bot_client=object(),
+                    config=cfg,
+                    schedule_label="11:00",
+                    state_path=state_path,
+                    output_dir=output_dir,
+                )
+
+        self.assertEqual(result["status"], "no_messages")
+        self.assertEqual(captured_channel_keys, ["alt"])
 
     def test_acquire_file_lock_recovers_stale_lock(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

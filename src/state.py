@@ -16,6 +16,9 @@ def default_state() -> dict[str, Any]:
     return {
         "last_message_ids": {},
         "sent_run_ids": [],
+        "channels_override": [],
+        "recent_topic_signatures": [],
+        "recent_headlines": [],
         "updated_at": _utc_now_iso(),
     }
 
@@ -43,6 +46,45 @@ def _normalize_state(state: dict[str, Any], max_run_ids: int = 30) -> dict[str, 
                 seen.add(run_id)
                 deduped.append(run_id)
         result["sent_run_ids"] = deduped[-max_run_ids:]
+
+    channels_override = state.get("channels_override", [])
+    if isinstance(channels_override, list):
+        normalized_channels: list[dict[str, str]] = []
+        seen_keys: set[str] = set()
+        for item in channels_override:
+            if not isinstance(item, dict):
+                continue
+            key = str(item.get("channel_key", "")).strip()
+            entity = str(item.get("entity", "")).strip()
+            if not key or not entity or key in seen_keys:
+                continue
+            seen_keys.add(key)
+            normalized_channels.append({"channel_key": key, "entity": entity})
+        result["channels_override"] = normalized_channels
+
+    topic_signatures = state.get("recent_topic_signatures", [])
+    if isinstance(topic_signatures, list):
+        deduped_signatures: list[str] = []
+        seen_signatures: set[str] = set()
+        for item in topic_signatures:
+            value = str(item).strip()
+            if not value or value in seen_signatures:
+                continue
+            seen_signatures.add(value)
+            deduped_signatures.append(value)
+        result["recent_topic_signatures"] = deduped_signatures[-500:]
+
+    recent_headlines = state.get("recent_headlines", [])
+    if isinstance(recent_headlines, list):
+        deduped_headlines: list[str] = []
+        seen_headlines: set[str] = set()
+        for item in recent_headlines:
+            value = str(item).strip()
+            if not value or value in seen_headlines:
+                continue
+            seen_headlines.add(value)
+            deduped_headlines.append(value)
+        result["recent_headlines"] = deduped_headlines[-200:]
 
     updated_at = state.get("updated_at")
     if isinstance(updated_at, str) and updated_at.strip():

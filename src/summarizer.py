@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass, replace
+import hashlib
 import json
 import random
 import re
@@ -23,9 +25,22 @@ REPAIR_SYSTEM_PROMPT = (
     "Fix malformed JSON into the requested schema only. No prose. Return JSON only."
 )
 
+DEFAULT_MODEL_PRICING_USD_PER_MILLION: dict[str, dict[str, float]] = {
+    "claude-haiku-4-5": {"input": 1.0, "output": 5.0},
+    "claude-sonnet-4-5": {"input": 3.0, "output": 15.0},
+    "claude-opus-4-5": {"input": 15.0, "output": 75.0},
+}
+
+
+@dataclass(frozen=True)
+class ModelResponse:
+    text: str
+    input_tokens: int = 0
+    output_tokens: int = 0
+
 
 class ModelCaller(Protocol):
-    async def call(self, model: str, system_prompt: str, user_prompt: str) -> str:
+    async def call(self, model: str, system_prompt: str, user_prompt: str) -> str | ModelResponse:
         ...
 
 
@@ -46,7 +61,7 @@ class AnthropicModelCaller:
         self._client = AsyncAnthropic(api_key=self._api_key)
         return self._client
 
-    async def call(self, model: str, system_prompt: str, user_prompt: str) -> str:
+    async def call(self, model: str, system_prompt: str, user_prompt: str) -> ModelResponse:
         client = self._ensure_client()
         response = await client.messages.create(
             model=model,
@@ -62,13 +77,101 @@ class AnthropicModelCaller:
                 chunks.append(text)
         if not chunks:
             raise ValueError("Model returned no text content")
-        return "\n".join(chunks)
+        usage = getattr(response, "usage", None)
+        input_tokens = int(getattr(usage, "input_tokens", 0) or 0)
+        output_tokens = int(getattr(usage, "output_tokens", 0) or 0)
+        return ModelResponse(
+            text="\n".join(chunks),
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+        )
 
 
 def estimate_tokens(text: str) -> int:
     if not text:
         return 0
     return max(1, len(text) // 4)
+
+
+def _coerce_model_response(
+    result: str | ModelResponse,
+    system_prompt: str,
+    user_prompt: str,
+) -> ModelResponse:
+    if isinstance(result, ModelResponse):
+        return result
+
+    text = str(result)
+    return ModelResponse(
+        text=text,
+        input_tokens=estimate_tokens(system_prompt) + estimate_tokens(user_prompt),
+        output_tokens=estimate_tokens(text),
+    )
+
+
+def _pricing_for_model(model: str, custom_pricing: dict[str, dict[str, float]]) -> tuple[float, float]:
+    if model in custom_pricing:
+        row = custom_pricing[model]
+        return float(row.get("input", 0.0)), float(row.get("output", 0.0))
+
+    for key, row in custom_pricing.items():
+        if model.startswith(key):
+            return float(row.get("input", 0.0)), float(row.get("output", 0.0))
+
+    for key, row in DEFAULT_MODEL_PRICING_USD_PER_MILLION.items():
+        if model.startswith(key):
+            return float(row.get("input", 0.0)), float(row.get("output", 0.0))
+
+    return 0.0, 0.0
+
+
+def _new_usage_ledger() -> JsonDict:
+    return {
+        "models": {},
+        "stages": {},
+        "total_input_tokens": 0,
+        "total_output_tokens": 0,
+        "total_estimated_cost_usd": 0.0,
+    }
+
+
+def _record_usage(
+    ledger: JsonDict,
+    *,
+    stage: str,
+    model: str,
+    input_tokens: int,
+    output_tokens: int,
+    model_pricing: dict[str, dict[str, float]],
+) -> None:
+    input_tokens = max(0, int(input_tokens))
+    output_tokens = max(0, int(output_tokens))
+    in_price, out_price = _pricing_for_model(model, model_pricing)
+    cost = (input_tokens / 1_000_000.0) * in_price + (output_tokens / 1_000_000.0) * out_price
+
+    models = ledger.setdefault("models", {})
+    model_bucket = models.setdefault(
+        model,
+        {"calls": 0, "input_tokens": 0, "output_tokens": 0, "estimated_cost_usd": 0.0},
+    )
+    model_bucket["calls"] += 1
+    model_bucket["input_tokens"] += input_tokens
+    model_bucket["output_tokens"] += output_tokens
+    model_bucket["estimated_cost_usd"] += cost
+
+    stages = ledger.setdefault("stages", {})
+    stage_bucket = stages.setdefault(
+        stage,
+        {"calls": 0, "input_tokens": 0, "output_tokens": 0, "estimated_cost_usd": 0.0},
+    )
+    stage_bucket["calls"] += 1
+    stage_bucket["input_tokens"] += input_tokens
+    stage_bucket["output_tokens"] += output_tokens
+    stage_bucket["estimated_cost_usd"] += cost
+
+    ledger["total_input_tokens"] = int(ledger.get("total_input_tokens", 0)) + input_tokens
+    ledger["total_output_tokens"] = int(ledger.get("total_output_tokens", 0)) + output_tokens
+    ledger["total_estimated_cost_usd"] = float(ledger.get("total_estimated_cost_usd", 0.0)) + cost
 
 
 def preprocess_messages(messages: list[Message], max_chars: int) -> list[Message]:
@@ -264,13 +367,26 @@ def _build_chunk_prompt(messages: list[Message], categories: list[str]) -> str:
     )
 
 
-def _build_merge_prompt(payloads: list[JsonDict], categories: list[str]) -> str:
+def _build_merge_prompt(
+    payloads: list[JsonDict],
+    categories: list[str],
+    recent_headlines: list[str] | None = None,
+) -> str:
     category_list = ", ".join(categories)
     payload_text = json.dumps(payloads, ensure_ascii=True)
+    recent = [item.strip() for item in (recent_headlines or []) if str(item).strip()]
+    prior_text = ""
+    if recent:
+        prior_text = (
+            "Recently covered headlines (avoid repeats unless there are material new facts):\n"
+            + "\n".join(f"- {item}" for item in recent[:50])
+            + "\n\n"
+        )
     return (
         "Merge these chunk summaries into a single final digest.\n"
         f"Use only these categories: {category_list}.\n"
         "Deduplicate near-identical topics.\n"
+        "Prefer net-new developments over repeating previously covered items.\n"
         "Keep output concise and scannable.\n"
         "Rules:\n"
         "- maximum 5 topics per category\n"
@@ -279,6 +395,7 @@ def _build_merge_prompt(payloads: list[JsonDict], categories: list[str]) -> str:
         "Return strict JSON with schema:\n"
         '{"categories":{"<Category>":[{"headline":"...","detail":"...","sources":["channel:message_id"]}]}}\n'
         "No markdown. No explanations.\n\n"
+        f"{prior_text}"
         f"ChunkSummariesJSON:{payload_text}"
     )
 
@@ -332,11 +449,25 @@ async def _call_model_with_retry(
     model: str,
     system_prompt: str,
     user_prompt: str,
+    stage: str,
+    usage_ledger: JsonDict | None,
+    model_pricing: dict[str, dict[str, float]],
     attempts: int = 3,
 ) -> str:
     for attempt in range(1, attempts + 1):
         try:
-            return await caller.call(model=model, system_prompt=system_prompt, user_prompt=user_prompt)
+            raw_result = await caller.call(model=model, system_prompt=system_prompt, user_prompt=user_prompt)
+            response = _coerce_model_response(raw_result, system_prompt=system_prompt, user_prompt=user_prompt)
+            if usage_ledger is not None:
+                _record_usage(
+                    usage_ledger,
+                    stage=stage,
+                    model=model,
+                    input_tokens=response.input_tokens,
+                    output_tokens=response.output_tokens,
+                    model_pricing=model_pricing,
+                )
+            return response.text
         except Exception as exc:
             if attempt >= attempts or not _is_transient_model_error(exc):
                 raise
@@ -353,12 +484,18 @@ async def _call_json_with_repair(
     user_prompt: str,
     categories: list[str],
     json_repair_retries: int,
+    stage_name: str,
+    usage_ledger: JsonDict | None,
+    model_pricing: dict[str, dict[str, float]],
 ) -> JsonDict:
     raw_response = await _call_model_with_retry(
         caller=caller,
         model=model,
         system_prompt=system_prompt,
         user_prompt=user_prompt,
+        stage=stage_name,
+        usage_ledger=usage_ledger,
+        model_pricing=model_pricing,
         attempts=3,
     )
 
@@ -374,6 +511,9 @@ async def _call_json_with_repair(
             model=model,
             system_prompt=REPAIR_SYSTEM_PROMPT,
             user_prompt=_build_repair_prompt(repaired, categories),
+            stage=f"{stage_name}_repair",
+            usage_ledger=usage_ledger,
+            model_pricing=model_pricing,
             attempts=2,
         )
         try:
@@ -391,6 +531,8 @@ async def _summarize_chunks(
     caller: ModelCaller,
     concurrency: int,
     json_repair_retries: int,
+    usage_ledger: JsonDict | None,
+    model_pricing: dict[str, dict[str, float]],
 ) -> list[JsonDict]:
     semaphore = asyncio.Semaphore(max(1, concurrency))
 
@@ -404,6 +546,9 @@ async def _summarize_chunks(
                 user_prompt=prompt,
                 categories=categories,
                 json_repair_retries=json_repair_retries,
+                stage_name="chunk",
+                usage_ledger=usage_ledger,
+                model_pricing=model_pricing,
             )
 
     results = await asyncio.gather(*(summarize_one(chunk) for chunk in chunks), return_exceptions=True)
@@ -476,6 +621,9 @@ async def _merge_payloads_recursively(
     caller: ModelCaller,
     target_tokens: int,
     json_repair_retries: int,
+    recent_headlines: list[str] | None,
+    usage_ledger: JsonDict | None,
+    model_pricing: dict[str, dict[str, float]],
 ) -> JsonDict:
     if not payloads:
         return {"categories": {category: [] for category in categories}}
@@ -490,7 +638,7 @@ async def _merge_payloads_recursively(
                 next_level.append(batch[0])
                 continue
 
-            prompt = _build_merge_prompt(batch, categories)
+            prompt = _build_merge_prompt(batch, categories, recent_headlines=recent_headlines)
             merged = await _call_json_with_repair(
                 caller=caller,
                 model=model,
@@ -498,6 +646,9 @@ async def _merge_payloads_recursively(
                 user_prompt=prompt,
                 categories=categories,
                 json_repair_retries=json_repair_retries,
+                stage_name="merge",
+                usage_ledger=usage_ledger,
+                model_pricing=model_pricing,
             )
             next_level.append(merged)
 
@@ -511,6 +662,7 @@ async def summarize_messages(
     config: Config,
     run_context: RunContext,
     model_caller: ModelCaller | None = None,
+    recent_headlines: list[str] | None = None,
 ) -> Summary:
     categories = config.categories
     if not messages:
@@ -518,12 +670,14 @@ async def summarize_messages(
             categories={category: [] for category in categories},
             model="none",
             generated_at=datetime.now(timezone.utc),
+            usage=_new_usage_ledger(),
         )
 
     preprocessed = preprocess_messages(messages, config.summarization.max_chars_per_message)
     chunks = chunk_messages_by_tokens(preprocessed, config.summarization.target_chunk_input_tokens)
 
     caller: ModelCaller = model_caller or AnthropicModelCaller(config.anthropic_api_key)
+    usage_ledger = _new_usage_ledger()
     chunk_candidates = _model_candidates(
         config.summarization.chunk_model_primary,
         config.summarization.chunk_model_fallbacks,
@@ -545,6 +699,8 @@ async def summarize_messages(
                 caller=caller,
                 concurrency=config.summarization.chunk_concurrency,
                 json_repair_retries=config.summarization.json_repair_retries,
+                usage_ledger=usage_ledger,
+                model_pricing=config.summarization.model_pricing_usd_per_million,
             )
             chunk_model_used = model
             break
@@ -569,6 +725,9 @@ async def summarize_messages(
                 caller=caller,
                 target_tokens=config.summarization.target_chunk_input_tokens,
                 json_repair_retries=config.summarization.json_repair_retries,
+                recent_headlines=recent_headlines,
+                usage_ledger=usage_ledger,
+                model_pricing=config.summarization.model_pricing_usd_per_million,
             )
             merge_model_used = model
             break
@@ -590,10 +749,11 @@ async def summarize_messages(
                 _format_stage_model_label("merge", merge_model_used, merge_candidates),
             ]
         ),
+        usage=usage_ledger,
     )
 
 
-def _payload_to_summary(payload: JsonDict, model: str) -> Summary:
+def _payload_to_summary(payload: JsonDict, model: str, usage: JsonDict | None = None) -> Summary:
     categories_raw = payload["categories"]
     categories: dict[str, list[Topic]] = {}
 
@@ -613,13 +773,82 @@ def _payload_to_summary(payload: JsonDict, model: str) -> Summary:
         categories=categories,
         model=model,
         generated_at=datetime.now(timezone.utc),
+        usage=usage or _new_usage_ledger(),
     )
+
+
+def _normalize_topic_text(text: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]+", " ", text.lower())).strip()
+
+
+def _topic_key(category: str, headline: str) -> str:
+    return f"{category.lower()}|{_normalize_topic_text(headline)}"
+
+
+def _topic_signature(category: str, headline: str, detail: str) -> str:
+    raw = f"{_topic_key(category, headline)}|{_normalize_topic_text(detail)}"
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+
+
+def deduplicate_summary_topics(summary: Summary) -> Summary:
+    updated: dict[str, list[Topic]] = {}
+    dropped = 0
+    for category, topics in summary.categories.items():
+        seen_keys: set[str] = set()
+        kept: list[Topic] = []
+        for topic in topics:
+            key = _topic_key(category, topic.headline)
+            if key in seen_keys:
+                dropped += 1
+                continue
+            seen_keys.add(key)
+            kept.append(topic)
+        updated[category] = kept
+    return replace(summary, categories=updated, deduplicated_topics=summary.deduplicated_topics + dropped)
+
+
+def apply_novelty_filter(summary: Summary, seen_signatures: list[str]) -> tuple[Summary, list[str]]:
+    seen_set = {item.strip() for item in seen_signatures if str(item).strip()}
+    added: list[str] = []
+    dropped = 0
+    updated: dict[str, list[Topic]] = {}
+
+    for category, topics in summary.categories.items():
+        kept: list[Topic] = []
+        for topic in topics:
+            signature = _topic_signature(category, topic.headline, topic.detail)
+            if signature in seen_set:
+                dropped += 1
+                continue
+            seen_set.add(signature)
+            added.append(signature)
+            kept.append(topic)
+        updated[category] = kept
+
+    return replace(summary, categories=updated, dropped_as_seen=summary.dropped_as_seen + dropped), added
+
+
+def collect_headlines(summary: Summary, limit: int = 200) -> list[str]:
+    headlines: list[str] = []
+    seen: set[str] = set()
+    for topics in summary.categories.values():
+        for topic in topics:
+            value = topic.headline.strip()
+            normalized = _normalize_topic_text(value)
+            if not value or not normalized or normalized in seen:
+                continue
+            seen.add(normalized)
+            headlines.append(value)
+            if len(headlines) >= limit:
+                return headlines
+    return headlines
 
 
 def render_summary_markdown(
     summary: Summary,
     run_context: RunContext,
     dropped_message_count: int = 0,
+    source_entities: dict[str, str] | None = None,
 ) -> str:
     lines: list[str] = []
     lines.append(f"# Telegram Digest ({run_context.run_id})")
@@ -634,8 +863,20 @@ def render_summary_markdown(
         )
     lines.append(f"- Generated at: {summary.generated_at.isoformat()}")
     lines.append(f"- Model: {summary.model}")
+    usage = summary.usage if isinstance(summary.usage, dict) else {}
+    total_input = int(usage.get("total_input_tokens", 0) or 0)
+    total_output = int(usage.get("total_output_tokens", 0) or 0)
+    total_cost = float(usage.get("total_estimated_cost_usd", 0.0) or 0.0)
+    if total_input or total_output:
+        lines.append(f"- Tokens: in={total_input}, out={total_output}")
+    if total_cost > 0:
+        lines.append(f"- Estimated model cost: ${total_cost:.4f}")
     if dropped_message_count:
         lines.append(f"- Dropped old messages due to cap: {dropped_message_count}")
+    if summary.deduplicated_topics:
+        lines.append(f"- Duplicate topics removed in this digest: {summary.deduplicated_topics}")
+    if summary.dropped_as_seen:
+        lines.append(f"- Repeated topics skipped from previous digests: {summary.dropped_as_seen}")
     lines.append("")
 
     top_items = _top_items(summary, limit=6)
@@ -656,7 +897,10 @@ def render_summary_markdown(
             lines.append(f"{idx}. **{topic.headline}**")
             lines.append(f"   - What happened: {topic.detail}")
             if topic.sources:
-                lines.append(f"   - Sources: {', '.join(topic.sources)}")
+                lines.append(
+                    "   - Sources: "
+                    + ", ".join(_render_source_ref(source, source_entities) for source in topic.sources)
+                )
         lines.append("")
 
     return "\n".join(lines).rstrip() + "\n"
@@ -678,3 +922,23 @@ def _top_items(summary: Summary, limit: int = 6) -> list[str]:
             if len(items) >= limit:
                 return items
     return items
+
+
+def _render_source_ref(source: str, source_entities: dict[str, str] | None) -> str:
+    value = source.strip()
+    match = re.match(r"^([^:\s]+):(\d+)$", value)
+    if not match:
+        return f"`{value}`"
+
+    channel_key = match.group(1)
+    message_id = match.group(2)
+    entity = (source_entities or {}).get(channel_key, "").strip()
+    if not entity:
+        return f"`{channel_key}:{message_id}`"
+
+    username = entity.lstrip("@").strip()
+    if not re.match(r"^[A-Za-z0-9_]{4,}$", username):
+        return f"`{channel_key}:{message_id}`"
+
+    link = f"https://t.me/{username}/{message_id}"
+    return f"[{channel_key}:{message_id}]({link})"

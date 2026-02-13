@@ -1,17 +1,26 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
+import json
 import os
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
+from .channel_management import resolve_active_channels
 from .fetcher import fetch_new_messages
 from .models import Config, RunContext
 from .sender import send_summary_file, write_summary_file
 from .state import is_run_sent, load_state, mark_run_sent, save_state
-from .summarizer import render_summary_markdown, summarize_messages
+from .summarizer import (
+    apply_novelty_filter,
+    collect_headlines,
+    deduplicate_summary_topics,
+    render_summary_markdown,
+    summarize_messages,
+)
 
 
 _IN_PROCESS_PIPELINE_LOCK = asyncio.Lock()
@@ -150,6 +159,45 @@ def _release_file_lock(lock_fd: int | None, lock_path: str) -> None:
         pass
 
 
+def _append_run_metrics_log(
+    output_dir: str,
+    run_context: RunContext,
+    *,
+    status: str,
+    model: str,
+    usage: dict[str, Any],
+    topics_count: int,
+    channels_count: int,
+    dropped_message_count: int,
+    dropped_topic_count: int,
+    output_file: str | None = None,
+) -> Path:
+    directory = Path(output_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "run_metrics.jsonl"
+
+    record = {
+        "run_id": run_context.run_id,
+        "status": status,
+        "scheduled_for": run_context.scheduled_for.isoformat(),
+        "window_start": run_context.window_start.isoformat() if run_context.window_start else None,
+        "window_end": run_context.window_end.isoformat() if run_context.window_end else None,
+        "timezone": run_context.timezone,
+        "model": model,
+        "usage": usage,
+        "topics_count": topics_count,
+        "channels_count": channels_count,
+        "dropped_message_count": dropped_message_count,
+        "dropped_topic_count": dropped_topic_count,
+        "output_file": output_file,
+        "logged_at": datetime.now(ZoneInfo("UTC")).isoformat(),
+    }
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, ensure_ascii=True, sort_keys=True))
+        handle.write("\n")
+    return path
+
+
 async def _run_pipeline_once(
     user_client: Any,
     bot_client: Any,
@@ -160,13 +208,15 @@ async def _run_pipeline_once(
     model_caller: Any | None,
 ) -> dict[str, Any]:
     state = load_state(state_path)
+    active_channels = resolve_active_channels(config, state)
+    active_config = replace(config, channels=active_channels)
 
     if is_run_sent(state, run_context.run_id):
         return {"status": "skipped_duplicate", "run_id": run_context.run_id}
 
     fetch_result = await fetch_new_messages(
         client=user_client,
-        config=config,
+        config=active_config,
         last_message_ids=state.get("last_message_ids", {}),
         window_start=run_context.window_start,
         window_end=run_context.window_end,
@@ -177,29 +227,57 @@ async def _run_pipeline_once(
     if not fetch_result.messages:
         mark_run_sent(state, run_context.run_id)
         save_state(state, state_path)
+        _append_run_metrics_log(
+            output_dir=output_dir,
+            run_context=run_context,
+            status="no_messages",
+            model="none",
+            usage={},
+            topics_count=0,
+            channels_count=len(active_channels),
+            dropped_message_count=fetch_result.dropped_message_count,
+            dropped_topic_count=0,
+            output_file=None,
+        )
         return {
             "status": "no_messages",
             "run_id": run_context.run_id,
             "dropped_message_count": fetch_result.dropped_message_count,
+            "channels_count": len(active_channels),
         }
+
+    recent_headlines = state.get("recent_headlines", [])
+    if not isinstance(recent_headlines, list):
+        recent_headlines = []
 
     summary = await summarize_messages(
         messages=fetch_result.messages,
-        config=config,
+        config=active_config,
         run_context=run_context,
         model_caller=model_caller,
+        recent_headlines=[str(item) for item in recent_headlines if str(item).strip()],
     )
+    summary = deduplicate_summary_topics(summary)
+    recent_signatures = state.get("recent_topic_signatures", [])
+    if not isinstance(recent_signatures, list):
+        recent_signatures = []
+    summary, new_signatures = apply_novelty_filter(summary, [str(item) for item in recent_signatures])
+    state["recent_topic_signatures"] = (
+        [str(item) for item in recent_signatures if str(item).strip()] + new_signatures
+    )[-500:]
+    state["recent_headlines"] = (recent_headlines + collect_headlines(summary, limit=80))[-200:]
 
     markdown = render_summary_markdown(
         summary=summary,
         run_context=run_context,
         dropped_message_count=fetch_result.dropped_message_count,
+        source_entities={channel.channel_key: channel.entity for channel in active_channels},
     )
 
     file_path = write_summary_file(markdown, output_dir=output_dir, run_context=run_context)
     await send_summary_file(
         bot_client=bot_client,
-        config=config,
+        config=active_config,
         file_path=file_path,
         run_context=run_context,
         summary=summary,
@@ -207,12 +285,29 @@ async def _run_pipeline_once(
 
     mark_run_sent(state, run_context.run_id)
     save_state(state, state_path)
+    topics_count = sum(len(items) for items in summary.categories.values())
+    metrics_path = _append_run_metrics_log(
+        output_dir=output_dir,
+        run_context=run_context,
+        status="sent",
+        model=summary.model,
+        usage=summary.usage,
+        topics_count=topics_count,
+        channels_count=len(active_channels),
+        dropped_message_count=fetch_result.dropped_message_count,
+        dropped_topic_count=summary.dropped_as_seen + summary.deduplicated_topics,
+        output_file=str(file_path),
+    )
 
     return {
         "status": "sent",
         "run_id": run_context.run_id,
         "output_file": str(file_path),
         "dropped_message_count": fetch_result.dropped_message_count,
+        "dropped_topic_count": summary.dropped_as_seen + summary.deduplicated_topics,
+        "channels_count": len(active_channels),
+        "estimated_cost_usd": float(summary.usage.get("total_estimated_cost_usd", 0.0) or 0.0),
+        "metrics_file": str(metrics_path),
     }
 
 

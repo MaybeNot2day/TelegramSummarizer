@@ -81,3 +81,34 @@
 - Summary model line now explicitly shows when a stage used fallback model(s).
 - This makes cost-impacting model escalations visible in each output markdown.
 
+## Deployment Prep
+- Added `deploy/telegram-summarizer.service` systemd template for always-on automation.
+- Added `DEPLOY_DIGITALOCEAN.md` with end-to-end droplet setup, first auth run, service install, verification, and update workflow.
+
+## Phase 10 - Trust, Cost Visibility, and Channel Ops
+- Added source-cited markdown rendering:
+  - summary sources now render as clickable Telegram links when channel entity is known.
+  - fallback to raw `channel:message_id` reference when a link cannot be built.
+- Added token/cost telemetry in summarizer:
+  - model calls now track input/output tokens per call.
+  - per-run usage aggregates include totals by model and by stage (chunk/merge/repair).
+  - cost estimate is computed from configurable per-model rates (`summarization.model_pricing_usd_per_million`) with sane defaults.
+- Added persistent per-run metrics logging:
+  - writes `output/run_metrics.jsonl` records with run/window/model/tokens/cost/topics/channels/output path.
+  - includes metrics for both `sent` and `no_messages` runs.
+- Added duplicate suppression and novelty filtering:
+  - intra-digest dedup removes repeated headlines.
+  - cross-digest novelty filter skips topics already seen in recent runs (state-backed).
+  - merge prompt now receives recent headlines and is instructed to prefer net-new developments.
+- Added bot-based channel management:
+  - owner-only commands handled in-process by bot listener.
+  - commands: `/channels`, `/add_channel`, `/remove_channel`, `/reset_channels`.
+  - channel overrides are persisted in state and applied automatically on the next run.
+- Extended state schema:
+  - `channels_override`, `recent_topic_signatures`, `recent_headlines`.
+  - normalization and bounded retention added for new fields.
+- Expanded tests:
+  - new `tests/test_channel_management.py`.
+  - scheduler coverage for state-driven channel override usage.
+  - summarizer tests for source-link rendering, usage metadata presence, dedup+novelty behavior.
+  - config-loader test for model pricing schema.

@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from main import resolve_env_path, verify_runtime_dependencies
+from main import _owner_matches_event, resolve_env_path, verify_runtime_dependencies
 
 
 class MainEnvResolutionTests(unittest.TestCase):
@@ -51,6 +51,14 @@ class MainEnvResolutionTests(unittest.TestCase):
     def test_verify_runtime_dependencies_ok_when_all_present(self) -> None:
         with patch("main.importlib.util.find_spec", return_value=object()):
             verify_runtime_dependencies()
+
+    def test_owner_matches_event_numeric_chat_id(self) -> None:
+        class Event:
+            chat_id = 123
+            sender_id = 456
+
+        self.assertTrue(_owner_matches_event(Event(), 123))
+        self.assertFalse(_owner_matches_event(Event(), 789))
 
 
 if __name__ == "__main__":
