@@ -62,9 +62,10 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
 
             with (
                 patch("src.scheduler.fetch_new_messages", new=AsyncMock(return_value=fetch_result)),
+                patch("src.scheduler.fetch_rss_items", new=AsyncMock(return_value=[])),
+                patch("src.scheduler.fetch_prices", new=AsyncMock(return_value=[])),
                 patch("src.scheduler.summarize_messages", new=AsyncMock(return_value=fake_summary)),
-                patch("src.scheduler.write_summary_file", return_value=root / "output" / "summary.md"),
-                patch("src.scheduler.send_summary_file", new=AsyncMock()),
+                patch("src.scheduler.send_summary_message", new=AsyncMock()),
             ):
                 first = await run_pipeline(
                     user_client=object(),

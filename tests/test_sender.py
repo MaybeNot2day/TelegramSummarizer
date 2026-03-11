@@ -4,37 +4,29 @@ from datetime import datetime, timezone
 import unittest
 
 from src.models import RunContext, Summary, Topic
-from src.sender import _build_caption
+from src.sender import _split_message
 
 
 class SenderTests(unittest.TestCase):
-    def test_build_caption_contains_date_window_and_highlights(self) -> None:
-        ctx = RunContext(
-            run_id="run-1",
-            scheduled_for=datetime(2026, 2, 12, 11, 0, tzinfo=timezone.utc),
-            started_at=datetime(2026, 2, 12, 11, 0, tzinfo=timezone.utc),
-            timezone="UTC",
-            window_start=datetime(2026, 2, 11, 23, 30, tzinfo=timezone.utc),
-            window_end=datetime(2026, 2, 12, 11, 0, tzinfo=timezone.utc),
-            summary_ordinal=1,
-        )
-        summary = Summary(
-            categories={
-                "Crypto": [Topic("BTC spikes", "Moved up", ["chan:1"])],
-                "Economics": [],
-                "AI": [],
-                "Other": [],
-            },
-            model="m",
-            generated_at=datetime.now(timezone.utc),
-        )
+    def test_split_message_short_returns_single_chunk(self) -> None:
+        text = "Hello world"
+        chunks = _split_message(text, max_len=100)
+        self.assertEqual(chunks, ["Hello world"])
 
-        caption = _build_caption(ctx, summary)
+    def test_split_message_long_splits_on_newlines(self) -> None:
+        lines = [f"line {i}" for i in range(50)]
+        text = "\n".join(lines)
+        chunks = _split_message(text, max_len=100)
+        self.assertGreater(len(chunks), 1)
+        for chunk in chunks:
+            self.assertLessEqual(len(chunk), 100 + max(len(l) + 1 for l in lines))
 
-        self.assertIn("Feb 12, 2026", caption)
-        self.assertIn("1st summary", caption)
-        self.assertIn("Highlights:", caption)
-        self.assertIn("More details", caption)
+    def test_split_message_reassembled_equals_original(self) -> None:
+        lines = [f"line {i}" for i in range(30)]
+        text = "\n".join(lines)
+        chunks = _split_message(text, max_len=50)
+        reassembled = "".join(chunks)
+        self.assertEqual(reassembled, text)
 
 
 if __name__ == "__main__":

@@ -6,19 +6,21 @@ import json
 import os
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, cast, List
 from zoneinfo import ZoneInfo
 
 from .channel_management import resolve_active_channels
 from .fetcher import fetch_new_messages
-from .models import Config, RunContext
-from .sender import send_summary_file, write_summary_file
+from .models import Config, Message, RunContext
+from .price_fetcher import fetch_prices, format_price_block
+from .rss_fetcher import RssItem, fetch_rss_items
+from .sender import send_summary_message
 from .state import is_run_sent, load_state, mark_run_sent, save_state
 from .summarizer import (
     apply_novelty_filter,
     collect_headlines,
     deduplicate_summary_topics,
-    render_summary_markdown,
+    render_summary_text,
     summarize_messages,
 )
 
@@ -198,6 +200,58 @@ def _append_run_metrics_log(
     return path
 
 
+def _rss_items_to_messages(rss_items: list[RssItem]) -> list[Message]:
+    """Convert RSS items to Message objects so they flow through the same summarizer pipeline."""
+    from datetime import timezone as _tz
+    messages: list[Message] = []
+    for item in rss_items:
+        # Encode source as "rss:<source_key>:<url>" so the summarizer can reference it
+        source_ref = f"rss_{item.source_key}"
+        text = item.title
+        if item.summary:
+            text = f"{item.title}. {item.summary}"
+        # Truncate to a reasonable size
+        if len(text) > 700:
+            text = text[:699] + "…"
+        messages.append(
+            Message(
+                channel_key=source_ref,
+                channel_name=item.source_key,
+                message_id=abs(hash(item.content_hash)) % (10 ** 9),  # stable pseudo-ID
+                date=item.published,
+                text=text,
+                is_forwarded=False,
+                is_reply=False,
+            )
+        )
+    return messages
+
+
+def _build_rss_link_map(rss_items: list[RssItem]) -> dict[str, str]:
+    """Map rss_<source_key> -> URL for the most recent item per source."""
+    link_map: dict[str, str] = {}
+    for item in rss_items:
+        key = f"rss_{item.source_key}"
+        # Keep first (highest-scored / most-recent) URL per source key
+        if key not in link_map:
+            link_map[key] = item.link
+    return link_map
+
+
+def _build_rss_seen_hashes(state: dict[str, Any]) -> set[str]:
+    raw = state.get("rss_seen_hashes", [])
+    if not isinstance(raw, list):
+        return set()
+    return {str(h) for h in raw if str(h).strip()}
+
+
+def _update_rss_seen_hashes(state: dict[str, Any], new_items: list[RssItem]) -> None:
+    existing = list(_build_rss_seen_hashes(state))
+    new_hashes = [item.content_hash for item in new_items]
+    combined = (existing + new_hashes)[-2000:]  # keep last 2000 hashes
+    state["rss_seen_hashes"] = combined
+
+
 async def _run_pipeline_once(
     user_client: Any,
     bot_client: Any,
@@ -214,17 +268,47 @@ async def _run_pipeline_once(
     if is_run_sent(state, run_context.run_id):
         return {"status": "skipped_duplicate", "run_id": run_context.run_id}
 
-    fetch_result = await fetch_new_messages(
+    # Fetch Telegram messages and RSS items concurrently
+    telegram_fetch_task = fetch_new_messages(
         client=user_client,
         config=active_config,
         last_message_ids=state.get("last_message_ids", {}),
         window_start=run_context.window_start,
         window_end=run_context.window_end,
     )
+    rss_seen = _build_rss_seen_hashes(state)
+    rss_fetch_task = fetch_rss_items(
+        window_start=run_context.window_start,
+        window_end=run_context.window_end,
+        seen_hashes=rss_seen,
+        min_score=0,
+    )
+    price_fetch_task = fetch_prices()
+
+    _gather_results = await asyncio.gather(
+        telegram_fetch_task, rss_fetch_task, price_fetch_task, return_exceptions=True
+    )
+
+    # Handle gather exceptions gracefully — Telegram failure is fatal; RSS/price are not.
+    if isinstance(_gather_results[0], Exception):
+        raise _gather_results[0]
+
+    from .fetcher import FetchResult as _FRC
+    from .rss_fetcher import RssItem as _RI
+    from .price_fetcher import PriceData as _PD
+
+    fetch_result: _FRC = cast(_FRC, _gather_results[0])
+    rss_items: list[_RI] = cast(list, _gather_results[1]) if not isinstance(_gather_results[1], Exception) else []
+    prices: list[_PD] = cast(list, _gather_results[2]) if not isinstance(_gather_results[2], Exception) else []
 
     state["last_message_ids"] = fetch_result.updated_last_message_ids
+    _update_rss_seen_hashes(state, rss_items)  # type: ignore[arg-type]
 
-    if not fetch_result.messages:
+    # Convert RSS items to Message objects and merge with Telegram messages
+    rss_messages = _rss_items_to_messages(rss_items)  # type: ignore[arg-type]
+    all_messages = list(fetch_result.messages) + rss_messages
+
+    if not all_messages:
         mark_run_sent(state, run_context.run_id)
         save_state(state, state_path)
         _append_run_metrics_log(
@@ -251,7 +335,7 @@ async def _run_pipeline_once(
         recent_headlines = []
 
     summary = await summarize_messages(
-        messages=fetch_result.messages,
+        messages=all_messages,
         config=active_config,
         run_context=run_context,
         model_caller=model_caller,
@@ -267,20 +351,23 @@ async def _run_pipeline_once(
     )[-500:]
     state["recent_headlines"] = (recent_headlines + collect_headlines(summary, limit=80))[-200:]
 
-    markdown = render_summary_markdown(
+    # Build source maps for link rendering
+    source_entities = {channel.channel_key: channel.entity for channel in active_channels}
+    rss_link_map = _build_rss_link_map(rss_items)  # type: ignore[arg-type]
+    price_block = format_price_block(prices)  # type: ignore[arg-type]
+
+    message_text = render_summary_text(
         summary=summary,
         run_context=run_context,
-        dropped_message_count=fetch_result.dropped_message_count,
-        source_entities={channel.channel_key: channel.entity for channel in active_channels},
+        price_block=price_block,
+        source_entities=source_entities,
+        rss_links=rss_link_map,
     )
 
-    file_path = write_summary_file(markdown, output_dir=output_dir, run_context=run_context)
-    await send_summary_file(
+    await send_summary_message(
         bot_client=bot_client,
         config=active_config,
-        file_path=file_path,
-        run_context=run_context,
-        summary=summary,
+        text=message_text,
     )
 
     mark_run_sent(state, run_context.run_id)
@@ -296,16 +383,16 @@ async def _run_pipeline_once(
         channels_count=len(active_channels),
         dropped_message_count=fetch_result.dropped_message_count,
         dropped_topic_count=summary.dropped_as_seen + summary.deduplicated_topics,
-        output_file=str(file_path),
+        output_file=None,
     )
 
     return {
         "status": "sent",
         "run_id": run_context.run_id,
-        "output_file": str(file_path),
         "dropped_message_count": fetch_result.dropped_message_count,
         "dropped_topic_count": summary.dropped_as_seen + summary.deduplicated_topics,
         "channels_count": len(active_channels),
+        "rss_items_count": len(rss_items),  # type: ignore[arg-type]
         "estimated_cost_usd": float(summary.usage.get("total_estimated_cost_usd", 0.0) or 0.0),
         "metrics_file": str(metrics_path),
     }

@@ -906,6 +906,109 @@ def render_summary_markdown(
     return "\n".join(lines).rstrip() + "\n"
 
 
+def render_summary_text(
+    summary: Summary,
+    run_context: RunContext,
+    price_block: str = "",
+    source_entities: dict[str, str] | None = None,
+    rss_links: dict[str, str] | None = None,
+) -> str:
+    """
+    Render the digest as a Telegram HTML message (no file attachment).
+
+    - Price block is prepended if provided.
+    - Each news item headline becomes a clickable link (first available source).
+    - Source refs are rendered as inline HTML <a> tags.
+    - rss_links maps a source_key (e.g. "blockworks") to a direct article URL so
+      RSS-sourced topics get a proper link instead of a t.me link.
+    """
+    lines: list[str] = []
+
+    # Header
+    day_label = run_context.scheduled_for.strftime("%b %d, %Y")
+    ordinal_text = "Digest"
+    if run_context.summary_ordinal is not None:
+        ordinal_text = f"{_ordinal(run_context.summary_ordinal)} summary"
+
+    if run_context.window_start and run_context.window_end:
+        window_str = (
+            f"{run_context.window_start.strftime('%H:%M')} – "
+            f"{run_context.window_end.strftime('%H:%M')} ({run_context.timezone})"
+        )
+    else:
+        window_str = ""
+
+    header_parts = [f"<b>{day_label} · {ordinal_text}</b>"]
+    if window_str:
+        header_parts.append(f"<i>{window_str}</i>")
+    lines.append("\n".join(header_parts))
+    lines.append("")
+
+    # Price block
+    if price_block:
+        lines.append(f"<b>{price_block}</b>")
+        lines.append("")
+
+    # Categories
+    for category, topics in summary.categories.items():
+        if not topics:
+            continue
+        lines.append(f"<b>— {category} —</b>")
+        for topic in topics:
+            link_url = _best_source_url(topic.sources, source_entities, rss_links)
+            headline_escaped = _html_escape(topic.headline)
+            if link_url:
+                headline_html = f'<a href="{link_url}">{headline_escaped}</a>'
+            else:
+                headline_html = f"<b>{headline_escaped}</b>"
+            detail_escaped = _html_escape(topic.detail)
+            lines.append(f"• {headline_html}")
+            lines.append(f"  {detail_escaped}")
+        lines.append("")
+
+    return "\n".join(lines).rstrip()
+
+
+def _ordinal(n: int) -> str:
+    if 10 <= (n % 100) <= 20:
+        suffix = "th"
+    else:
+        suffix = {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+    return f"{n}{suffix}"
+
+
+def _html_escape(text: str) -> str:
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+
+
+def _best_source_url(
+    sources: list[str],
+    source_entities: dict[str, str] | None,
+    rss_links: dict[str, str] | None,
+) -> str | None:
+    """
+    Return the best URL for a topic's sources list.
+    Priority: RSS direct link > Telegram t.me link.
+    """
+    for source in sources:
+        value = source.strip()
+        # Check if this is an RSS source key (no colon-digit pattern)
+        if rss_links and value in rss_links:
+            return rss_links[value]
+
+        # Try Telegram t.me link
+        match = re.match(r"^([^:\s]+):(\d+)$", value)
+        if match:
+            channel_key = match.group(1)
+            message_id = match.group(2)
+            entity = (source_entities or {}).get(channel_key, "").strip()
+            if entity:
+                username = entity.lstrip("@").strip()
+                if re.match(r"^[A-Za-z0-9_]{4,}$", username):
+                    return f"https://t.me/{username}/{message_id}"
+    return None
+
+
 def _compact_detail(text: str, max_chars: int = 280) -> str:
     value = " ".join(text.split()).strip()
     if len(value) <= max_chars:

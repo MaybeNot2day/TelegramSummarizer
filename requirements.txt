@@ -5,3 +5,5 @@ python-dotenv
 pyyaml
 jsonschema
 tenacity
+feedparser
+aiohttp
